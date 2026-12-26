@@ -1,0 +1,13 @@
+{
+  "block.seedheart.seed_heart": "Семенное сердце",
+  "item.seedheart.seed_heart": "Семенное сердце",
+  "itemGroup.seedheart": "Семенное сердце",
+  "container.seedheart.seed_heart": "Семенное сердце",
+  "gui.seedheart.max": "МАКС",
+  "gui.seedheart.tooltip.dome": "Уровень %s из 5",
+  "gui.seedheart.tooltip.slot": "Сюда семена. Тратятся только на прокачку",
+  "gui.seedheart.tooltip.bar": "До уровня %s: %s / %s",
+  "gui.seedheart.tooltip.bar_max": "Сердце выросло",
+  "gui.seedheart.tooltip.light": "Уровень %s: зона %sx%s, рост x%s",
+  "gui.seedheart.tooltip.zone": "Показать зону"
+}

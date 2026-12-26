@@ -1,0 +1,715 @@
+//! Seed Heart (Семенное сердце) — native Horizon API 0.2 mod.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use mod_api::{
+    self, BlockAnimateTickEvent, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent,
+    BlockEntityTickReply, BlockEntityTicksEvent, BlockEntityTypeKey, BlockPart, CanPlaceItemEvent,
+    ClientHost, Compound, Hooks, RandomSource, Host, InteractionResult, ItemKey, LevelRef, LevelSide,
+    MenuPart, MenuSlotRulesEvent, MenuButtonEvent, ModContainer, ParticleKey, ParticleOptions, ScreenClickEvent, ScreenTooltipEvent,     Registrar, RegistrationContext, Screen, ScreenDrawEvent, ScreenEvent, ServerHost, Tag,
+    UseItemOnEvent, UseWithoutItemEvent,
+};
+
+const BLOCK_ID: &str = "seedheart:seed_heart";
+const MENU_ID: &str = "seedheart:seed_heart";
+const GUI_TEXTURE: &str = "seedheart:gui/container/seed_heart";
+const SPROUT_TEXTURES: [&str; 6] = [
+    "seedheart:block/sprout_0",
+    "seedheart:block/sprout_1",
+    "seedheart:block/sprout_2",
+    "seedheart:block/sprout_3",
+    "seedheart:block/sprout_4",
+    "seedheart:block/sprout_5",
+];
+
+/// Growth multiplier labels K shown in light hover tooltip (SPEC.md).
+const MULTIPLIERS: [u32; 5] = [2, 3, 4, 5, 12];
+
+/// Exact GUI rects (x, y, w, h) relative to window top-left (0..176, 0..166).
+const RECT_DOME: [f32; 4] = [11.0, 19.0, 50.0, 52.0];
+const RECT_SLOT: [f32; 4] = [80.0, 35.0, 16.0, 16.0];
+const RECT_BAR: [f32; 4] = [71.0, 63.0, 94.0, 6.0];
+const RECT_ZONE_BTN: [f32; 4] = [146.0, 14.0, 20.0, 18.0];
+const LIGHT_X0: f32 = 107.0;
+const LIGHT_STEP: f32 = 13.0;
+const LIGHT_Y: f32 = 37.0;
+const LIGHT_SIZE: f32 = 7.0;
+const BTN_SHOW_ZONE: i32 = 1;
+
+fn in_rect(at: [f32; 2], r: [f32; 4]) -> bool {
+    at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3]
+}
+
+fn tr(host: &dyn ClientHost, key: &str, fallback: &str) -> String {
+    host.translate(key).unwrap_or_else(|| fallback.to_owned())
+}
+
+fn fmt_tr(host: &dyn ClientHost, key: &str, fallback: &str, args: &[String]) -> String {
+    let mut s = tr(host, key, fallback);
+    for a in args {
+        if let Some(pos) = s.find("%s") {
+            s.replace_range(pos..pos + 2, a);
+        }
+    }
+    s
+}
+
+fn tooltip_for(host: &dyn ClientHost, at: [f32; 2], level: usize, progress: u32) -> Option<String> {
+    if in_rect(at, RECT_DOME) {
+        return Some(fmt_tr(
+            host,
+            "gui.seedheart.tooltip.dome",
+            "Level %s of 5",
+            &[level.to_string()],
+        ));
+    }
+    if in_rect(at, RECT_SLOT) {
+        return Some(tr(
+            host,
+            "gui.seedheart.tooltip.slot",
+            "Insert seeds here. Used only for upgrading",
+        ));
+    }
+    if in_rect(at, RECT_BAR) {
+        return if level >= 5 {
+            Some(tr(
+                host,
+                "gui.seedheart.tooltip.bar_max",
+                "The heart is fully grown",
+            ))
+        } else {
+            let need = THRESHOLDS[level];
+            Some(fmt_tr(
+                host,
+                "gui.seedheart.tooltip.bar",
+                "To level %s: %s / %s",
+                &[(level + 1).to_string(), progress.to_string(), need.to_string()],
+            ))
+        };
+    }
+    for i in 0..5usize {
+        let lr = [LIGHT_X0 + (i as f32) * LIGHT_STEP, LIGHT_Y, LIGHT_SIZE, LIGHT_SIZE];
+        if in_rect(at, lr) {
+            let lvl = i + 1;
+            let side = RADII[lvl] * 2 + 1;
+            let mult = MULTIPLIERS[i];
+            return Some(fmt_tr(
+                host,
+                "gui.seedheart.tooltip.light",
+                "Level %s: %sx%s zone, x%s growth",
+                &[lvl.to_string(), side.to_string(), side.to_string(), mult.to_string()],
+            ));
+        }
+    }
+    if in_rect(at, RECT_ZONE_BTN) {
+        return Some(tr(host, "gui.seedheart.tooltip.zone", "Show zone"));
+    }
+    None
+}
+
+/// Seeds accepted by Seed Heart (SPEC.md).
+const ACCEPTED_SEEDS: [&str; 5] = [
+    "minecraft:wheat_seeds",
+    "minecraft:beetroot_seeds",
+    "minecraft:melon_seeds",
+    "minecraft:pumpkin_seeds",
+    "minecraft:torchflower_seeds",
+];
+
+/// Seeds required per level transition: 0->1:16, 1->2:32, 2->3:64, 3->4:128, 4->5:256.
+const THRESHOLDS: [u32; 5] = [16, 32, 64, 128, 256];
+/// Horizontal radius by level 0..5 (zones: 0, 5x5, 9x9, 13x13, 17x17, 21x21).
+const RADII: [i32; 6] = [0, 2, 4, 6, 8, 10];
+/// Extra growth tick chance (%) per crop every 40 ticks (2s) by level 0..5.
+const CHANCES: [u32; 6] = [0, 3, 6, 9, 12, 32];
+
+const FEED_INTERVAL: u32 = 4;
+const PULSE_INTERVAL: u32 = 40;
+const HIGHLIGHT_TICKS: u32 = 60;
+
+#[derive(Default)]
+struct SharedState {
+    /// Active Seed Hearts (dimension, pos) -> level (used for non-stacking highest-level check).
+    hearts: Mutex<HashMap<(String, [i32; 3]), u32>>,
+    /// Remaining highlight ticks when Shift+right-clicked with empty hand.
+    highlights: Mutex<HashMap<(String, [i32; 3]), u32>>,
+    /// Per-heart ephemeral tick counter (never stuck when BlockEntityTickReply::Unchanged).
+    ticks: Mutex<HashMap<(String, [i32; 3]), u32>>,
+    /// Cached crop positions per Seed Heart (refreshed on pulse).
+    seed_keys: Mutex<Vec<ItemKey>>,
+    pollen_key: Mutex<Option<ParticleKey>>,
+}
+
+impl SharedState {
+    fn is_seed_key(&self, key: &ItemKey) -> bool {
+        self.seed_keys
+            .lock()
+            .map(|keys| keys.iter().any(|k| k == key))
+            .unwrap_or(false)
+    }
+
+    fn is_seed_id(id: &str) -> bool {
+        ACCEPTED_SEEDS.contains(&id)
+    }
+
+    fn next_tick(&self, dim: &str, pos: [i32; 3]) -> u32 {
+        let Ok(mut map) = self.ticks.lock() else {
+            return 0;
+        };
+        let entry = map.entry((dim.to_owned(), pos)).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn update_heart(&self, dim: &str, pos: [i32; 3], level: u32) {
+        if let Ok(mut map) = self.hearts.lock() {
+            map.insert((dim.to_owned(), pos), level);
+        }
+    }
+
+    /// Returns true iff THIS heart is the unique owner of `crop_pos`
+    /// (highest level wins; equal levels break ties deterministically by position so
+    /// two adjacent hearts of the same level NEVER double-boost the same crop).
+    fn owns_crop(&self, dim: &str, heart_pos: [i32; 3], heart_level: u32, crop_pos: [i32; 3]) -> bool {
+        if heart_level == 0 {
+            return false;
+        }
+        let Ok(map) = self.hearts.lock() else {
+            return false;
+        };
+        let mut best: Option<(u32, [i32; 3])> = None;
+        for ((d, hpos), &lvl) in map.iter() {
+            if lvl == 0 || d != dim {
+                continue;
+            }
+            let r = RADII[lvl.min(5) as usize];
+            if (crop_pos[0] - hpos[0]).abs() <= r
+                && (crop_pos[2] - hpos[2]).abs() <= r
+                && (crop_pos[1] - hpos[1]).abs() <= 1
+            {
+                let cand = (lvl, *hpos);
+                if best.is_none_or(|b| cand > b) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best == Some((heart_level, heart_pos))
+    }
+
+    fn trigger_highlight(&self, dim: &str, pos: [i32; 3]) {
+        if let Ok(mut map) = self.highlights.lock() {
+            map.insert((dim.to_owned(), pos), HIGHLIGHT_TICKS);
+        }
+    }
+
+    fn take_highlight_tick(&self, dim: &str, pos: [i32; 3]) -> bool {
+        let Ok(mut map) = self.highlights.lock() else {
+            return false;
+        };
+        let key = (dim.to_owned(), pos);
+        if let Some(left) = map.get_mut(&key) {
+            if *left > 0 {
+                *left -= 1;
+                return true;
+            }
+            map.remove(&key);
+        }
+        false
+    }
+}
+
+fn saved_u32(nbt: &Compound, key: &str) -> u32 {
+    match nbt.get(&key.into()) {
+        Some(Tag::Int(v)) => u32::try_from(*v).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn set_saved_u32(nbt: &mut Compound, key: &str, value: u32) {
+    nbt.insert(key.into(), Tag::Int(i32::try_from(value).unwrap_or(i32::MAX)));
+}
+
+fn in_place_level(host: &dyn ServerHost) -> Option<LevelRef> {
+    host.levels()
+        .list_levels()
+        .into_iter()
+        .find(|level| level.in_place(host))
+}
+
+fn max_crop_age(block_id: &str) -> Option<u32> {
+    match block_id {
+        "minecraft:wheat" | "minecraft:carrots" | "minecraft:potatoes" => Some(7),
+        "minecraft:beetroots" => Some(3),
+        "minecraft:melon_stem" | "minecraft:pumpkin_stem" => Some(7),
+        "minecraft:torchflower_crop" => Some(1),
+        _ => None,
+    }
+}
+
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+fn container() -> ModContainer {
+    let all = vec![0usize];
+    ModContainer {
+        slots: 1,
+        faces: std::array::from_fn(|_| all.clone()),
+        inputs: vec![0],
+        outputs: vec![],
+        menu: Some(MENU_ID.to_owned()),
+    }
+}
+
+fn screen_layout() -> Screen {
+    Screen {
+        width: 176.0,
+        height: 166.0,
+        slots: vec![Some([80.0, 35.0])],
+        inventory_x: 8.0,
+        inventory_y: 84.0,
+        own_labels: true,
+        own_background: false,
+        ..Screen::default()
+    }
+}
+
+struct HeartPart {
+    shared: Arc<SharedState>,
+}
+
+#[mod_api::horizon_part]
+impl BlockPart for HeartPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for HeartPart {
+    fn block_entity(
+        &self,
+        _level: LevelSide,
+        _event: &mut BlockEntityEvent<'_>,
+    ) -> Option<Compound> {
+        let mut c = Compound::new();
+        c.insert("Level".into(), Tag::Int(0));
+        c.insert("Progress".into(), Tag::Int(0));
+        c.insert("Tick".into(), Tag::Int(0));
+        Some(c)
+    }
+
+    fn screen(&self, _host: &dyn Host, _event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        Some(screen_layout())
+    }
+
+    fn screen_draw(&self, host: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
+        let [x, y] = event.origin;
+        // Background 176x166
+        let _ = event.draw.sprite(
+            GUI_TEXTURE,
+            [0.0, 0.0, 176.0, 166.0],
+            [x, y, 176.0, 166.0],
+            None,
+        );
+        let level = event.data.first().copied().unwrap_or(0).clamp(0, 5) as usize;
+        let progress = event.data.get(1).copied().unwrap_or(0).max(0) as u32;
+
+        let title = tr(host, "container.seedheart.seed_heart", "Seed Heart");
+        event
+            .draw
+            .text(&title, [x + 8.0, y + 7.0], 0xFF40_4040, false);
+
+        // Sprout inside dome (11,19, 50x52), x2 scale = 32x32, bottom at y=63 -> top at y=31, center x=11+9=20
+        let _ = event.draw.sprite(
+            SPROUT_TEXTURES[level.min(5)],
+            [0.0, 0.0, 16.0, 16.0],
+            [x + 20.0, y + 31.0, 32.0, 32.0],
+            None,
+        );
+
+        // 5 level indicator lights: sprite UV (176,8) 7x7 at x=107+i*13, y=37 (SPEC.md).
+        for i in 0..level.min(5) {
+            let ix = x + LIGHT_X0 + (i as f32) * LIGHT_STEP;
+            let _ = event.draw.sprite(
+                GUI_TEXTURE,
+                [176.0, 8.0, LIGHT_SIZE, LIGHT_SIZE],
+                [ix, y + LIGHT_Y, LIGHT_SIZE, LIGHT_SIZE],
+                None,
+            );
+        }
+
+        // Progress bar fill UV (0,170) 94x6 at (71,63)
+        let (frac, label) = if level >= 5 {
+            (1.0f32, tr(host, "gui.seedheart.max", "MAX"))
+        } else {
+            let need = THRESHOLDS[level];
+            let f = (progress as f32 / need as f32).clamp(0.0, 1.0);
+            (f, format!("{progress} / {need}"))
+        };
+        let fill_w = (frac * 94.0).round();
+        if fill_w > 0.0 {
+            let _ = event.draw.sprite(
+                GUI_TEXTURE,
+                [0.0, 170.0, fill_w, 6.0],
+                [x + 71.0, y + 63.0, fill_w, 6.0],
+                None,
+            );
+        }
+        event
+            .draw
+            .text(&label, [x + 98.0, y + 73.0], 0xFF40_4040, false);
+
+        // Zone label hint inside button area (146,14, 20x18)
+        let zone = if level == 0 { 0 } else { RADII[level] * 2 + 1 };
+        let ztxt = if zone == 0 {
+            "-".to_owned()
+        } else {
+            format!("{zone}x{zone}")
+        };
+        event
+            .draw
+            .text(&ztxt, [x + 146.0, y + 3.0], 0xFF2D_6B3A, false);
+    }
+
+    fn screen_tooltip(&self, host: &dyn ClientHost, event: &mut ScreenTooltipEvent<'_>) {
+        let level = event.data.first().copied().unwrap_or(0).clamp(0, 5) as usize;
+        let progress = event.data.get(1).copied().unwrap_or(0).max(0) as u32;
+        if let Some(line) = tooltip_for(host, event.at, level, progress) {
+            event.lines.push(line);
+        }
+    }
+
+    fn screen_click(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut ScreenClickEvent<'_>,
+    ) -> Option<i32> {
+        if !event.right && in_rect(event.at, RECT_ZONE_BTN) {
+            return Some(BTN_SHOW_ZONE);
+        }
+        None
+    }
+
+    fn menu_button(&self, _host: &mut dyn ServerHost, event: &mut MenuButtonEvent<'_>) {
+        if event.context.id == BTN_SHOW_ZONE {
+            set_saved_u32(&mut event.entity.nbt, "Highlight", HIGHLIGHT_TICKS);
+        }
+    }
+
+    fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        let Some(lv) = in_place_level(host) else {
+            *event.reply = BlockEntityTickReply::Unchanged;
+            return;
+        };
+        let dim = lv.dimension().id(&*host).unwrap_or_else(|| host.dimension().to_owned());
+        let pos = event.pos;
+
+        let mut level = saved_u32(&event.entity.nbt, "Level").min(5);
+        let mut progress = saved_u32(&event.entity.nbt, "Progress");
+        let tick = self.shared.next_tick(&dim, pos);
+        let mut changed = false;
+
+        self.shared.update_heart(&dim, pos, level);
+        let stage_str = level.min(5).to_string();
+        if lv.block_property(&*host, pos, "stage").as_deref() != Some(stage_str.as_str()) {
+            let _ = host.set_block_property(pos, "stage", &stage_str);
+        }
+
+        // 1. Seed consumption: 1 seed every 4 ticks (stops at level 4)
+        if event.entity.items.is_empty() {
+            event.entity.items.resize(1, None);
+        }
+        if level < 5 && tick % FEED_INTERVAL == 0 {
+            if let Some(stack) = event.entity.items[0].as_ref() {
+                let id = stack.item().id(&*host);
+                if SharedState::is_seed_id(&id) && stack.count() > 0 {
+                    let next_count = stack.count() - 1;
+                    if next_count == 0 {
+                        event.entity.items[0] = None;
+                    } else {
+                        let mut updated = stack.clone();
+                        updated.set_count(next_count);
+                        event.entity.items[0] = Some(updated);
+                    }
+                    progress += 1;
+                    let need = THRESHOLDS[level as usize];
+                    if progress >= need {
+                        progress -= need;
+                        level += 1;
+                        self.shared.update_heart(&dim, pos, level);
+                        self.shared.trigger_highlight(&dim, pos);
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Growth pulse: every 60 ticks, boost crops on farmland in zone
+        if level > 0 && tick % PULSE_INTERVAL == 0 {
+            let r = RADII[level as usize];
+            let chance = CHANCES[level as usize];
+            let mut h = hash_u32(
+                tick.wrapping_mul(374_761_393)
+                    ^ (pos[0] as u32).wrapping_mul(668_265_263)
+                    ^ (pos[2] as u32).wrapping_mul(2_246_822_519),
+            );
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    for dy in -1..=1 {
+                        let cpos = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+                        if !self.shared.owns_crop(&dim, pos, level, cpos) {
+                            continue;
+                        }
+                        let Some(block) = lv.block(&*host, cpos) else {
+                            continue;
+                        };
+                        let bid = block.id(&*host);
+                        let Some(max_age) = max_crop_age(&bid) else {
+                            continue;
+                        };
+                        // Check farmland directly underneath
+                        let below = [cpos[0], cpos[1] - 1, cpos[2]];
+                        let on_farmland = lv
+                            .block(&*host, below)
+                            .is_some_and(|b| b.id(&*host) == "minecraft:farmland");
+                        if !on_farmland {
+                            continue;
+                        }
+                        let age = lv
+                            .block_property(&*host, cpos, "age")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(max_age);
+                        if age >= max_age {
+                            continue;
+                        }
+                        h = hash_u32(h.wrapping_add(1));
+                        if (h % 100) < chance {
+                            let next_age = (age + 1).to_string();
+                            let _ = host.set_block_property(cpos, "age", &next_age);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sync saved state & menu data slots [level, progress]
+        set_saved_u32(&mut event.entity.nbt, "Level", level);
+        set_saved_u32(&mut event.entity.nbt, "Progress", progress);
+        if event.entity.data.len() < 2 {
+            event.entity.data.resize(2, 0);
+        }
+        let next_data = [level as i32, progress as i32];
+        if event.entity.data[..2] != next_data {
+            event.entity.data[..2].copy_from_slice(&next_data);
+            changed = true;
+        }
+        let nbt_hl = saved_u32(&event.entity.nbt, "Highlight");
+        if nbt_hl > 0 {
+            self.shared.trigger_highlight(&dim, pos);
+            set_saved_u32(&mut event.entity.nbt, "Highlight", 0);
+            changed = true;
+        }
+        if self.shared.take_highlight_tick(&dim, pos) {
+            changed = true;
+        }
+        *event.reply = if changed {
+            BlockEntityTickReply::Changed
+        } else {
+            BlockEntityTickReply::Unchanged
+        };
+    }
+
+    fn can_place_item(&self, event: &mut CanPlaceItemEvent<'_>) -> Option<bool> {
+        if event.slot == 0 {
+            Some(self.shared.is_seed_key(&event.stack.item()))
+        } else {
+            Some(false)
+        }
+    }
+}
+
+struct ClickPart {
+    shared: Arc<SharedState>,
+}
+
+#[mod_api::horizon_part]
+impl BlockPart for ClickPart {
+    fn use_without_item(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseWithoutItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let click = event.click;
+        let sneaking = host
+            .player(click.player)
+            .and_then(|p| p.entity().is_shift_key_down(&*host))
+            == Some(true);
+        if sneaking {
+            let dim = click.dimension.key().id().to_string();
+            self.shared.trigger_highlight(&dim, click.pos);
+            return Some(InteractionResult::Success);
+        }
+        None
+    }
+
+    fn use_item_on(
+        &self,
+        _host: &mut dyn ServerHost,
+        _event: &mut UseItemOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        None
+    }
+}
+
+struct SeedMenuRules;
+
+#[mod_api::horizon_part]
+impl MenuPart for SeedMenuRules {
+    fn menu_slot_rules(&self, host: &dyn Host, event: &mut MenuSlotRulesEvent<'_>) {
+        if event.menu != MENU_ID {
+            return;
+        }
+        if event.slot == 0 {
+            let item = event.stack.item().id(host);
+            event.may_place = SharedState::is_seed_id(&item);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SeedHeartMod {
+    shared: Arc<SharedState>,
+}
+
+#[mod_api::horizon_mod]
+impl Hooks for SeedHeartMod {
+    fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
+        let mut keys = Vec::with_capacity(ACCEPTED_SEEDS.len());
+        for id in ACCEPTED_SEEDS {
+            keys.push(registrar.item_key(id));
+        }
+        if let Ok(mut guard) = self.shared.seed_keys.lock() {
+            *guard = keys;
+        }
+        if let Ok(mut g) = self.shared.pollen_key.lock() {
+            *g = Some(registrar.particle_key("minecraft:spore_blossom_air"));
+        }
+
+        let block = registrar.block_key(BLOCK_ID);
+        registrar.block_container(&block, container());
+        let kind: BlockEntityTypeKey = registrar
+            .block_entity_type(BLOCK_ID)
+            .blocks(&[BLOCK_ID])
+            .build();
+        let _ = registrar.block_entity_part(
+            &kind,
+            HeartPart {
+                shared: Arc::clone(&self.shared),
+            },
+        );
+        let _ = registrar.block_part(
+            block,
+            ClickPart {
+                shared: Arc::clone(&self.shared),
+            },
+        );
+        let _ = registrar.menu_part(MENU_ID, SeedMenuRules);
+    }
+
+    fn block_animate_tick(&self, host: &mut dyn ClientHost, event: &mut BlockAnimateTickEvent<'_>) {
+        if event.state.block().id(&*host) != BLOCK_ID {
+            return;
+        }
+        if event.random.next_int_bound(6).unwrap_or(1) == 0 {
+            if let Ok(guard) = self.shared.pollen_key.lock() {
+                if let Some(key) = *guard {
+                    let at = [
+                        event.pos[0] as f64 + 0.5,
+                        event.pos[1] as f64 + 0.75,
+                        event.pos[2] as f64 + 0.5,
+                    ];
+                    host.add_particle(&ParticleOptions::simple(key), at, [0.0, 0.02, 0.0]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_filter_accepts_only_five_seeds() {
+        for s in ACCEPTED_SEEDS {
+            assert!(SharedState::is_seed_id(s), "should accept {s}");
+        }
+        assert!(!SharedState::is_seed_id("minecraft:diamond"));
+        assert!(!SharedState::is_seed_id("minecraft:dirt"));
+    }
+
+    #[test]
+    fn thresholds_radii_chances_match_spec() {
+        assert_eq!(THRESHOLDS, [16, 32, 64, 128, 256]);
+        assert_eq!(RADII, [0, 2, 4, 6, 8, 10]);
+        assert_eq!(CHANCES, [0, 3, 6, 9, 12, 32]);
+    }
+
+    #[test]
+    fn range_all_directions_and_levels() {
+        let state = SharedState::default();
+        for lvl in 1..=5u32 {
+            let r = RADII[lvl as usize];
+            state.update_heart("minecraft:overworld", [0, 64, 0], lvl);
+            // All 4 cardinal directions & 4 corners at exact edge + dy in -1..=1
+            for dy in -1..=1 {
+                assert!(state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [r, 64 + dy, 0]));
+                assert!(state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [-r, 64 + dy, 0]));
+                assert!(state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [0, 64 + dy, r]));
+                assert!(state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [0, 64 + dy, -r]));
+                assert!(state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [r, 64 + dy, r]));
+                assert!(state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [-r, 64 + dy, -r]));
+            }
+            // Strictly outside horizontal & vertical bounds
+            assert!(!state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [r + 1, 64, 0]));
+            assert!(!state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [0, 64, -(r + 1)]));
+            assert!(!state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [0, 66, 0]));
+            assert!(!state.owns_crop("minecraft:overworld", [0, 64, 0], lvl, [0, 62, 0]));
+        }
+    }
+
+    #[test]
+    fn two_adjacent_hearts_different_levels_no_stack() {
+        let state = SharedState::default();
+        let a = [0, 64, 0];
+        let b = [1, 64, 0];
+        state.update_heart("minecraft:overworld", a, 1);
+        state.update_heart("minecraft:overworld", b, 3);
+        // Overlap belongs ONLY to higher-level heart B
+        assert!(!state.owns_crop("minecraft:overworld", a, 1, [0, 64, 1]));
+        assert!(state.owns_crop("minecraft:overworld", b, 3, [0, 64, 1]));
+    }
+
+    #[test]
+    fn two_adjacent_hearts_same_level_no_double_boost() {
+        let state = SharedState::default();
+        let a = [0, 64, 0];
+        let b = [1, 64, 0];
+        state.update_heart("minecraft:overworld", a, 2);
+        state.update_heart("minecraft:overworld", b, 2);
+        // Exactly ONE of the two owns every overlapping crop (never both!)
+        for dx in -4..=5 {
+            for dz in -4..=4 {
+                let c = [dx, 64, dz];
+                let oa = state.owns_crop("minecraft:overworld", a, 2, c);
+                let ob = state.owns_crop("minecraft:overworld", b, 2, c);
+                assert!(!(oa && ob), "double boost at {c:?}");
+            }
+        }
+    }
+}
