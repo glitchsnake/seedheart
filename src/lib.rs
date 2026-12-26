@@ -757,6 +757,7 @@ fn try_place_on_water(
     shared: &SharedState,
     host: &mut dyn ServerHost,
     player_uuid: u128,
+    hand: mod_api::Hand,
     stack: &ItemStack,
     max_dist: f64,
 ) -> Option<InteractionResult> {
@@ -786,27 +787,43 @@ fn try_place_on_water(
                     let place = [bx, by + 1, bz];
                     if is_air(&*host, &lv, place) {
                         let (lvl, prog) = read_saved_from_stack(stack).unwrap_or((0, 0));
+                        shared.queue_restore(&dim, place, lvl, prog);
                         let cmd = format!(
                             "execute in {dim} run setblock {} {} {} {BLOCK_ID}[in_water=true,stage={lvl}]",
                             place[0], place[1], place[2]
                         );
-                        if host.commands().run_command(&cmd) {
-                            shared.queue_restore(&dim, place, lvl, prog);
+                        let _ = host.commands().run_command(&cmd);
+                        // Only consume the EXACT held stack if the block was actually placed!
+                        let placed = lv
+                            .block(&*host, place)
+                            .is_some_and(|b| b.id(&*host) == BLOCK_ID);
+                        if placed {
                             let mode = player.game_mode(&*host);
                             if mode != Some(GameMode::Creative) {
-                                let name = player.name(&*host).unwrap_or_default();
-                                if !name.is_empty() {
-                                    let _ = host
-                                        .commands()
-                                        .run_command(&format!("clear {name} {BLOCK_ID} 1"));
+                                let remaining = stack.count().saturating_sub(1);
+                                let next = if remaining == 0 {
+                                    None
+                                } else {
+                                    let mut s = stack.clone();
+                                    s.set_count(remaining);
+                                    Some(s)
+                                };
+                                let slot = match hand {
+                                    mod_api::Hand::Main => player.selected_slot(&*host).map(|s| s as u32),
+                                    mod_api::Hand::Off => Some(40u32),
+                                };
+                                if let Some(slot) = slot {
+                                    let _ = player.set_inventory_slot(host, slot, next);
                                 }
                             }
                             return Some(InteractionResult::SuccessServer);
                         }
+                        let _ = shared.take_restore(&dim, place);
+                        return Some(InteractionResult::Fail);
                     }
                 }
-                // Stop on flowing water or non-air surface above water (don't place underwater).
-                return Some(InteractionResult::Fail);
+                // Stop on flowing water or non-air surface above water (don't cancel normal clicks).
+                return None;
             }
             if !matches!(bid.as_str(), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
                 return None;
@@ -814,6 +831,69 @@ fn try_place_on_water(
         }
         d += 0.05;
     }
+    None
+}
+
+/// Places Seed Heart on the water surface directly above a clicked underwater spot.
+fn place_above_water_column(
+    shared: &SharedState,
+    host: &mut dyn ServerHost,
+    player_uuid: u128,
+    hand: mod_api::Hand,
+    stack: &ItemStack,
+    start_water: [i32; 3],
+) -> Option<InteractionResult> {
+    let lv = in_place_level(host)?;
+    let dim = lv.dimension().id(&*host).unwrap_or_else(|| host.dimension().to_owned());
+    let mut top = start_water;
+    // Walk up at most 6 blocks to find the water surface.
+    for _ in 0..6 {
+        let above = [top[0], top[1] + 1, top[2]];
+        if lv.block(&*host, above).is_some_and(|b| b.id(&*host) == "minecraft:water") {
+            top = above;
+        } else {
+            break;
+        }
+    }
+    if !is_water_source(&*host, &lv, top) {
+        return None;
+    }
+    let place = [top[0], top[1] + 1, top[2]];
+    if !is_air(&*host, &lv, place) {
+        return None;
+    }
+    let player = host.player(player_uuid)?;
+    let (lvl, prog) = read_saved_from_stack(stack).unwrap_or((0, 0));
+    shared.queue_restore(&dim, place, lvl, prog);
+    let cmd = format!(
+        "execute in {dim} run setblock {} {} {} {BLOCK_ID}[in_water=true,stage={lvl}]",
+        place[0], place[1], place[2]
+    );
+    let _ = host.commands().run_command(&cmd);
+    let placed = lv
+        .block(&*host, place)
+        .is_some_and(|b| b.id(&*host) == BLOCK_ID);
+    if placed {
+        if player.game_mode(&*host) != Some(GameMode::Creative) {
+            let remaining = stack.count().saturating_sub(1);
+            let next = if remaining == 0 {
+                None
+            } else {
+                let mut s = stack.clone();
+                s.set_count(remaining);
+                Some(s)
+            };
+            let slot = match hand {
+                mod_api::Hand::Main => player.selected_slot(&*host).map(|s| s as u32),
+                mod_api::Hand::Off => Some(40u32),
+            };
+            if let Some(slot) = slot {
+                let _ = player.set_inventory_slot(host, slot, next);
+            }
+        }
+        return Some(InteractionResult::SuccessServer);
+    }
+    let _ = shared.take_restore(&dim, place);
     None
 }
 
@@ -827,7 +907,24 @@ impl ItemPart for HeartItemPart {
         let HostSide::Server(server) = host else {
             return None;
         };
-        try_place_on_water(&self.shared, server, event.player, event.stack, 5.5)
+        let lv = in_place_level(server)?;
+        // Only intercept when vanilla would replace a water block (never solid-block placement!).
+        let target = [
+            event.pos[0] + event.face[0],
+            event.pos[1] + event.face[1],
+            event.pos[2] + event.face[2],
+        ];
+        if lv.block(&*server, target).is_some_and(|b| b.id(&*server) == "minecraft:water") {
+            return place_above_water_column(
+                &self.shared,
+                server,
+                event.player,
+                event.hand,
+                event.stack,
+                target,
+            );
+        }
+        None
     }
 
     fn use_item(
@@ -838,7 +935,7 @@ impl ItemPart for HeartItemPart {
         let HostSide::Server(server) = host else {
             return None;
         };
-        try_place_on_water(&self.shared, server, event.player, event.stack, 5.0)
+        try_place_on_water(&self.shared, server, event.player, event.hand, event.stack, 5.0)
     }
 }
 

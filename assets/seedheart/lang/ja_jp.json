@@ -10,6 +10,6 @@
   "gui.seedheart.tooltip.bar_max": "種の心臓は最大まで育ちました",
   "gui.seedheart.tooltip.light": "レベル %s：範囲 %sx%s、成長 x%s",
   "gui.seedheart.tooltip.zone": "範囲を表示",
-  "item.seedheart.seed_heart.level": "種の心 (Lv. %s)",
-  "item.seedheart.seed_heart.level_progress": "種の心 (Lv. %s • %s/%s)"
+  "item.seedheart.seed_heart.level": "種の心臓 (Lv. %s)",
+  "item.seedheart.seed_heart.level_progress": "種の心臓 (Lv. %s • %s/%s)"
 }
