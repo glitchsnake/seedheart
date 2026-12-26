@@ -11,10 +11,11 @@
     "G": "minecraft:glass",
     "C": "minecraft:copper_ingot",
     "D": "minecraft:dirt",
-    "P": "minecraft:spruce_planks"
+    "P": "#minecraft:planks"
   },
   "result": {
     "id": "seedheart:seed_heart",
     "count": 1
-  }
+  },
+  "show_notification": true
 }
