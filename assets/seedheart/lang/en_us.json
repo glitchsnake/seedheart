@@ -9,5 +9,7 @@
   "gui.seedheart.tooltip.bar": "To level %s: %s / %s",
   "gui.seedheart.tooltip.bar_max": "The heart is fully grown",
   "gui.seedheart.tooltip.light": "Level %s: %sx%s zone, x%s growth",
-  "gui.seedheart.tooltip.zone": "Show zone"
+  "gui.seedheart.tooltip.zone": "Show zone",
+  "item.seedheart.seed_heart.level": "Seed Heart (Lv. %s)",
+  "item.seedheart.seed_heart.level_progress": "Seed Heart (Lv. %s • %s/%s)"
 }

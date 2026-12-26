@@ -9,5 +9,7 @@
   "gui.seedheart.tooltip.bar": "До рівня %s: %s / %s",
   "gui.seedheart.tooltip.bar_max": "Серце виросло",
   "gui.seedheart.tooltip.light": "Рівень %s: зона %sx%s, ріст x%s",
-  "gui.seedheart.tooltip.zone": "Показати зону"
+  "gui.seedheart.tooltip.zone": "Показати зону",
+  "item.seedheart.seed_heart.level": "Насіннєве серце (рів. %s)",
+  "item.seedheart.seed_heart.level_progress": "Насіннєве серце (рів. %s • %s/%s)"
 }

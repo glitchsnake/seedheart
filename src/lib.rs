@@ -3,11 +3,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    self, BlockAnimateTickEvent, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent,
-    BlockEntityTickReply, BlockEntityTicksEvent, BlockEntityTypeKey, BlockPart, CanPlaceItemEvent,
-    ClientHost, Compound, Hooks, RandomSource, Host, InteractionResult, ItemKey, LevelRef, LevelSide,
-    MenuPart, MenuSlotRulesEvent, MenuButtonEvent, ModContainer, ParticleKey, ParticleOptions, ScreenClickEvent, ScreenTooltipEvent,     Registrar, RegistrationContext, Screen, ScreenDrawEvent, ScreenEvent, ServerHost, Tag,
-    UseItemOnEvent, UseWithoutItemEvent,
+    self, BlockAnimateTickEvent, BlockDropsEvent, BlockEntityEvent, BlockEntityPart,
+    BlockEntityTickEvent, BlockEntityTickReply, BlockEntityTicksEvent, BlockEntityTypeKey,
+    BlockKey, BlockPart, CanPlaceItemEvent, ClientHost, Compound, Flow, GameMode, Hooks, Host, HostSide,
+    InteractionResult, ItemKey, ItemPart, ItemStack, LevelHost, LevelRef, LevelSide, MenuButtonEvent,
+    MenuPart, MenuSlotRulesEvent, ModContainer, ParticleKey, ParticleOptions, RandomSource,
+    Registrar, RegistrationContext, Screen, ScreenClickEvent, ScreenDrawEvent, ScreenEvent,
+    ScreenTooltipEvent, ServerHost, SetPlacedByEvent, Tag, UseItemEvent, UseItemOnEvent,
+    UseOnEvent, UseWithoutItemEvent,
 };
 
 const BLOCK_ID: &str = "seedheart:seed_heart";
@@ -135,6 +138,11 @@ struct SharedState {
     highlights: Mutex<HashMap<(String, [i32; 3]), u32>>,
     /// Per-heart ephemeral tick counter (never stuck when BlockEntityTickReply::Unchanged).
     ticks: Mutex<HashMap<(String, [i32; 3]), u32>>,
+    /// Pending (Level, Progress) to restore into a newly placed Seed Heart's block entity NBT.
+    pending_restore: Mutex<HashMap<(String, [i32; 3]), (u32, u32)>>,
+    /// Cached block & item keys for zero-lookup comparison in LevelHost-only hooks like `block_drops`.
+    heart_block_key: Mutex<Option<BlockKey>>,
+    heart_item_key: Mutex<Option<ItemKey>>,
     /// Cached crop positions per Seed Heart (refreshed on pulse).
     seed_keys: Mutex<Vec<ItemKey>>,
     pollen_key: Mutex<Option<ParticleKey>>,
@@ -202,6 +210,22 @@ impl SharedState {
         }
     }
 
+    fn queue_restore(&self, dim: &str, pos: [i32; 3], level: u32, progress: u32) {
+        if level == 0 && progress == 0 {
+            return;
+        }
+        if let Ok(mut map) = self.pending_restore.lock() {
+            map.insert((dim.to_owned(), pos), (level.min(5), progress));
+        }
+    }
+
+    fn take_restore(&self, dim: &str, pos: [i32; 3]) -> Option<(u32, u32)> {
+        self.pending_restore
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&(dim.to_owned(), pos)))
+    }
+
     fn take_highlight_tick(&self, dim: &str, pos: [i32; 3]) -> bool {
         let Ok(mut map) = self.highlights.lock() else {
             return false;
@@ -215,6 +239,21 @@ impl SharedState {
             map.remove(&key);
         }
         false
+    }
+}
+
+fn read_saved_from_stack(stack: &ItemStack) -> Option<(u32, u32)> {
+    let patch = stack.components()?.as_nbt();
+    let custom = match patch.get(&"minecraft:custom_data".into()) {
+        Some(Tag::Compound(c)) => c,
+        _ => return None,
+    };
+    let level = saved_u32(custom, "seedheart_level").min(5);
+    let progress = saved_u32(custom, "seedheart_progress");
+    if level > 0 || progress > 0 {
+        Some((level, progress))
+    } else {
+        None
     }
 }
 
@@ -243,6 +282,106 @@ fn max_crop_age(block_id: &str) -> Option<u32> {
         "minecraft:melon_stem" | "minecraft:pumpkin_stem" => Some(7),
         "minecraft:torchflower_crop" => Some(1),
         _ => None,
+    }
+}
+
+/// Vanilla max column height for pillar crops accelerated by Seed Heart v0.1.2.
+fn tall_crop_max_height(block_id: &str) -> Option<i32> {
+    match block_id {
+        "minecraft:sugar_cane" => Some(3),
+        "minecraft:cactus" => Some(3),
+        "minecraft:bamboo" => Some(16),
+        _ => None,
+    }
+}
+
+fn is_water_source(host: &dyn Host, lv: &LevelRef, pos: [i32; 3]) -> bool {
+    let is_water = lv
+        .block(host, pos)
+        .is_some_and(|b| b.id(host) == "minecraft:water");
+    if !is_water {
+        return false;
+    }
+    lv.block_property(host, pos, "level").as_deref() == Some("0")
+}
+
+fn is_air(host: &dyn Host, lv: &LevelRef, pos: [i32; 3]) -> bool {
+    lv.block(host, pos)
+        .is_some_and(|b| matches!(b.id(host).as_str(), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"))
+}
+
+fn cactus_can_grow_at(host: &dyn Host, lv: &LevelRef, pos: [i32; 3]) -> bool {
+    if !is_air(host, lv, pos) {
+        return false;
+    }
+    for [ox, oz] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+        if !is_air(host, lv, [pos[0] + ox, pos[1], pos[2] + oz]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Grows the top block of a sugar cane, cactus, or bamboo column by one vanilla growth tick.
+fn tick_tall_crop(
+    host: &mut dyn ServerHost,
+    lv: &LevelRef,
+    dim: &str,
+    base_pos: [i32; 3],
+    block_id: &str,
+    max_h: i32,
+) {
+    // Only tick from the base block of the column so one column = one plant.
+    let below = [base_pos[0], base_pos[1] - 1, base_pos[2]];
+    if lv.block(&*host, below).is_some_and(|b| b.id(&*host) == block_id) {
+        return;
+    }
+    let mut top = base_pos;
+    let mut height = 1i32;
+    while height < max_h {
+        let next = [top[0], top[1] + 1, top[2]];
+        if lv.block(&*host, next).is_some_and(|b| b.id(&*host) == block_id) {
+            top = next;
+            height += 1;
+        } else {
+            break;
+        }
+    }
+    if height >= max_h {
+        return;
+    }
+    let above = [top[0], top[1] + 1, top[2]];
+    if block_id == "minecraft:cactus" {
+        if !cactus_can_grow_at(&*host, lv, above) {
+            return;
+        }
+    } else if !is_air(&*host, lv, above) {
+        return;
+    }
+
+    if block_id == "minecraft:bamboo" {
+        let cmd = format!(
+            "execute in {dim} run setblock {} {} {} minecraft:bamboo",
+            above[0], above[1], above[2]
+        );
+        let _ = host.commands().run_command(&cmd);
+        return;
+    }
+
+    // Sugar cane & cactus advance age 0..15; place new block above on 15.
+    let age = lv
+        .block_property(&*host, top, "age")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if age < 15 {
+        let _ = host.set_block_property(top, "age", &(age + 1).to_string());
+    } else {
+        let _ = host.set_block_property(top, "age", "0");
+        let cmd = format!(
+            "execute in {dim} run setblock {} {} {} {block_id}",
+            above[0], above[1], above[2]
+        );
+        let _ = host.commands().run_command(&cmd);
     }
 }
 
@@ -414,10 +553,29 @@ impl BlockEntityPart for HeartPart {
         let tick = self.shared.next_tick(&dim, pos);
         let mut changed = false;
 
+        if let Some((rlvl, rprog)) = self.shared.take_restore(&dim, pos) {
+            level = rlvl.min(5);
+            progress = rprog;
+            set_saved_u32(&mut event.entity.nbt, "Level", level);
+            set_saved_u32(&mut event.entity.nbt, "Progress", progress);
+            changed = true;
+        }
+
         self.shared.update_heart(&dim, pos, level);
         let stage_str = level.min(5).to_string();
         if lv.block_property(&*host, pos, "stage").as_deref() != Some(stage_str.as_str()) {
             let _ = host.set_block_property(pos, "stage", &stage_str);
+        }
+
+        // Sync water-surface roots: NEVER break/drop when water is removed; just hide/show roots.
+        let below_heart = [pos[0], pos[1] - 1, pos[2]];
+        let in_water_str = if is_water_source(&*host, &lv, below_heart) {
+            "true"
+        } else {
+            "false"
+        };
+        if lv.block_property(&*host, pos, "in_water").as_deref() != Some(in_water_str) {
+            let _ = host.set_block_property(pos, "in_water", in_water_str);
         }
 
         // 1. Seed consumption: 1 seed every 4 ticks (stops at level 4)
@@ -469,6 +627,17 @@ impl BlockEntityPart for HeartPart {
                             continue;
                         };
                         let bid = block.id(&*host);
+                        if let Some(max_h) = tall_crop_max_height(&bid) {
+                            let below_base = [cpos[0], cpos[1] - 1, cpos[2]];
+                            if lv.block(&*host, below_base).is_some_and(|b| b.id(&*host) == bid) {
+                                continue;
+                            }
+                            h = hash_u32(h.wrapping_add(1));
+                            if (h % 100) < chance {
+                                tick_tall_crop(host, &lv, &dim, cpos, &bid, max_h);
+                            }
+                            continue;
+                        }
                         let Some(max_age) = max_crop_age(&bid) else {
                             continue;
                         };
@@ -564,6 +733,113 @@ impl BlockPart for ClickPart {
     ) -> Option<InteractionResult> {
         None
     }
+
+    fn set_placed_by(&self, host: &mut dyn ServerHost, event: &mut SetPlacedByEvent<'_>) {
+        if let Some(stack) = event.stack {
+            if let Some((lvl, prog)) = read_saved_from_stack(stack) {
+                let dim = event
+                    .level
+                    .dimension()
+                    .id(&*host)
+                    .unwrap_or_else(|| host.dimension().to_owned());
+                self.shared.queue_restore(&dim, event.pos, lvl, prog);
+            }
+        }
+    }
+}
+
+struct HeartItemPart {
+    shared: Arc<SharedState>,
+}
+
+/// Raycasts up to 5 blocks from player eye for a water source surface (like a lily pad).
+fn try_place_on_water(
+    shared: &SharedState,
+    host: &mut dyn ServerHost,
+    player_uuid: u128,
+    stack: &ItemStack,
+    max_dist: f64,
+) -> Option<InteractionResult> {
+    let lv = in_place_level(host)?;
+    let dim = lv.dimension().id(&*host).unwrap_or_else(|| host.dimension().to_owned());
+    let player = host.player(player_uuid)?;
+    let ent = player.entity();
+    let pos = ent.position(&*host)?;
+    let [yaw_deg, pitch_deg] = ent.rotation(&*host)?;
+    let sneaking = ent.is_shift_key_down(&*host) == Some(true);
+    let eye_y = pos[1] + if sneaking { 1.27 } else { 1.62 };
+
+    let yaw = (yaw_deg as f64).to_radians();
+    let pitch = (pitch_deg as f64).to_radians();
+    let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+
+    let mut d = 0.05;
+    while d <= max_dist {
+        let bx = (pos[0] + dir[0] * d).floor() as i32;
+        let by = (eye_y + dir[1] * d).floor() as i32;
+        let bz = (pos[2] + dir[2] * d).floor() as i32;
+        let bpos = [bx, by, bz];
+        if let Some(block) = lv.block(&*host, bpos) {
+            let bid = block.id(&*host);
+            if bid == "minecraft:water" {
+                if is_water_source(&*host, &lv, bpos) {
+                    let place = [bx, by + 1, bz];
+                    if is_air(&*host, &lv, place) {
+                        let (lvl, prog) = read_saved_from_stack(stack).unwrap_or((0, 0));
+                        let cmd = format!(
+                            "execute in {dim} run setblock {} {} {} {BLOCK_ID}[in_water=true,stage={lvl}]",
+                            place[0], place[1], place[2]
+                        );
+                        if host.commands().run_command(&cmd) {
+                            shared.queue_restore(&dim, place, lvl, prog);
+                            let mode = player.game_mode(&*host);
+                            if mode != Some(GameMode::Creative) {
+                                let name = player.name(&*host).unwrap_or_default();
+                                if !name.is_empty() {
+                                    let _ = host
+                                        .commands()
+                                        .run_command(&format!("clear {name} {BLOCK_ID} 1"));
+                                }
+                            }
+                            return Some(InteractionResult::SuccessServer);
+                        }
+                    }
+                }
+                // Stop on flowing water or non-air surface above water (don't place underwater).
+                return Some(InteractionResult::Fail);
+            }
+            if !matches!(bid.as_str(), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
+                return None;
+            }
+        }
+        d += 0.05;
+    }
+    None
+}
+
+#[mod_api::horizon_part]
+impl ItemPart for HeartItemPart {
+    fn use_on(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(server) = host else {
+            return None;
+        };
+        try_place_on_water(&self.shared, server, event.player, event.stack, 5.5)
+    }
+
+    fn use_item(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(server) = host else {
+            return None;
+        };
+        try_place_on_water(&self.shared, server, event.player, event.stack, 5.0)
+    }
 }
 
 struct SeedMenuRules;
@@ -601,6 +877,13 @@ impl Hooks for SeedHeartMod {
         }
 
         let block = registrar.block_key(BLOCK_ID);
+        let item_key = registrar.item_key(BLOCK_ID);
+        if let Ok(mut g) = self.shared.heart_block_key.lock() {
+            *g = Some(block);
+        }
+        if let Ok(mut g) = self.shared.heart_item_key.lock() {
+            *g = Some(item_key);
+        }
         registrar.block_container(&block, container());
         let kind: BlockEntityTypeKey = registrar
             .block_entity_type(BLOCK_ID)
@@ -619,6 +902,69 @@ impl Hooks for SeedHeartMod {
             },
         );
         let _ = registrar.menu_part(MENU_ID, SeedMenuRules);
+        let _ = registrar.item_part(
+            item_key,
+            HeartItemPart {
+                shared: Arc::clone(&self.shared),
+            },
+        );
+    }
+
+    fn block_drops(&self, host: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) -> Flow {
+        let block_key = self.shared.heart_block_key.lock().ok().and_then(|g| *g);
+        let item_key = self.shared.heart_item_key.lock().ok().and_then(|g| *g);
+        if block_key != Some(event.state.block()) {
+            return Flow::Continue;
+        }
+        let Some(be) = event.block_entity else {
+            return Flow::Continue;
+        };
+        let Some(nbt) = host.block_entity_data(be) else {
+            return Flow::Continue;
+        };
+        let level = saved_u32(&nbt, "Level").min(5);
+        let progress = saved_u32(&nbt, "Progress");
+        if level == 0 && progress == 0 {
+            return Flow::Continue;
+        }
+        let mut custom = Compound::new();
+        set_saved_u32(&mut custom, "seedheart_level", level);
+        set_saved_u32(&mut custom, "seedheart_progress", progress);
+        let mut patch = Compound::new();
+        patch.insert("minecraft:max_stack_size".into(), Tag::Int(1));
+        let mut name_comp = Compound::new();
+        if level >= 5 || progress == 0 {
+            name_comp.insert(
+                "translate".into(),
+                Tag::String("item.seedheart.seed_heart.level".into()),
+            );
+            name_comp.insert(
+                "with".into(),
+                Tag::List(vec![Tag::String(level.to_string().as_str().into())]),
+            );
+        } else {
+            let need = THRESHOLDS[level as usize];
+            name_comp.insert(
+                "translate".into(),
+                Tag::String("item.seedheart.seed_heart.level_progress".into()),
+            );
+            name_comp.insert(
+                "with".into(),
+                Tag::List(vec![
+                    Tag::String(level.to_string().as_str().into()),
+                    Tag::String(progress.to_string().as_str().into()),
+                    Tag::String(need.to_string().as_str().into()),
+                ]),
+            );
+        }
+        patch.insert("minecraft:item_name".into(), Tag::Compound(name_comp));
+        patch.insert("minecraft:custom_data".into(), Tag::Compound(custom));
+        for drop in event.drops.iter_mut() {
+            if item_key == Some(drop.stack.item()) {
+                let _ = drop.stack.set_components(patch.clone());
+            }
+        }
+        Flow::Continue
     }
 
     fn block_animate_tick(&self, host: &mut dyn ClientHost, event: &mut BlockAnimateTickEvent<'_>) {
@@ -711,5 +1057,13 @@ mod tests {
                 assert!(!(oa && ob), "double boost at {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn tall_crop_vanilla_heights() {
+        assert_eq!(tall_crop_max_height("minecraft:sugar_cane"), Some(3));
+        assert_eq!(tall_crop_max_height("minecraft:cactus"), Some(3));
+        assert_eq!(tall_crop_max_height("minecraft:bamboo"), Some(16));
+        assert_eq!(tall_crop_max_height("minecraft:wheat"), None);
     }
 }

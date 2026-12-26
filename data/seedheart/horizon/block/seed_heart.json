@@ -59,9 +59,17 @@
         "4",
         "5"
       ]
+    },
+    "in_water": {
+      "type": "enum",
+      "values": [
+        "false",
+        "true"
+      ]
     }
   },
   "default_state": {
-    "stage": "0"
+    "stage": "0",
+    "in_water": "false"
   }
 }

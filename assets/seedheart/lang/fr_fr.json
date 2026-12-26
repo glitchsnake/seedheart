@@ -9,5 +9,7 @@
   "gui.seedheart.tooltip.bar": "Vers le niveau %s : %s / %s",
   "gui.seedheart.tooltip.bar_max": "Le cœur est entièrement développé",
   "gui.seedheart.tooltip.light": "Niveau %s : zone %sx%s, croissance x%s",
-  "gui.seedheart.tooltip.zone": "Afficher la zone"
+  "gui.seedheart.tooltip.zone": "Afficher la zone",
+  "item.seedheart.seed_heart.level": "Cœur de graine (Niv. %s)",
+  "item.seedheart.seed_heart.level_progress": "Cœur de graine (Niv. %s • %s/%s)"
 }
