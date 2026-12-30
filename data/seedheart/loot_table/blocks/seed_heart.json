@@ -1,5 +1,6 @@
 {
   "type": "minecraft:block",
+  "random_sequence": "seedheart:blocks/seed_heart",
   "pools": [
     {
       "rolls": 1.0,
@@ -9,9 +10,11 @@
           "name": "seedheart:seed_heart"
         }
       ],
-      "condition": {
-        "type": "minecraft:survives_explosion"
-      }
+      "conditions": [
+        {
+          "condition": "minecraft:survives_explosion"
+        }
+      ]
     }
   ]
 }
